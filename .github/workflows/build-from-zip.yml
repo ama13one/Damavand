@@ -54,7 +54,7 @@ jobs:
               printf '%s\n' "${CHANGED_ZIPS[@]}"
               exit 1
             else
-              ZIP_FILE="SkillMotion-1.7.zip"
+              ZIP_FILE="DAMAVAND-2.1.zip"
             fi
           fi
 
