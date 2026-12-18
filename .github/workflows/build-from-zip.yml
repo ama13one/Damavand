@@ -1,5 +1,5 @@
 
-name: Build SkillMotion Android APK
+name: Build DAMAVAND Android APK
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ on:
       zip_file:
         description: "Exact ZIP filename in the repository root"
         required: true
-        default: "SkillMotion-1.7.zip"
+        default: "DAMAVAND-2.1.zip"
         type: string
 
   push:
@@ -212,7 +212,7 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SkillMotion-debug-APK
+          name: DAMAVAND-debug-APK
           path: ${{ steps.extract.outputs.project_dir }}/**/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
