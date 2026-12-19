@@ -1,20 +1,19 @@
-
 name: Build DAMAVAND Android APK
 
 on:
   workflow_dispatch:
     inputs:
       zip_file:
-        description: "Exact ZIP filename in the repository root"
-        required: true
-        default: "DAMAVAND-2.1.zip"
+        description: "Optional: exact ZIP filename in repository root (leave empty for automatic selection)"
+        required: false
+        default: ""
         type: string
 
   push:
     branches:
       - main
     paths:
-      - "**.zip"
+      - "*.zip"
       - ".github/workflows/build-from-zip.yml"
 
 permissions:
@@ -28,6 +27,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Select and extract project ZIP
         id: extract
@@ -38,28 +39,51 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+          ZIP_FILE=""
+
+          # A manually supplied filename always takes priority.
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "${INPUT_ZIP:-}" ]; then
             ZIP_FILE="$INPUT_ZIP"
           else
-            mapfile -t CHANGED_ZIPS < <(
-              git diff-tree --no-commit-id --name-only -r \
-                "$GITHUB_SHA" -- '*.zip' |
-                grep -E '^[^/]+\.zip$' || true
-            )
+            # For an upload/push, prefer the ZIP file changed in that commit.
+            if [ "$EVENT_NAME" = "push" ]; then
+              mapfile -t CHANGED_ZIPS < <(
+                git diff-tree --no-commit-id --name-only -r \
+                  "$GITHUB_SHA" -- '*.zip' |
+                  grep -E '^[^/]+\.zip$' || true
+              )
 
-            if [ "${#CHANGED_ZIPS[@]}" -eq 1 ]; then
-              ZIP_FILE="${CHANGED_ZIPS[0]}"
-            elif [ "${#CHANGED_ZIPS[@]}" -gt 1 ]; then
-              echo "::error::Multiple ZIP files changed. Run this workflow manually and specify one ZIP."
-              printf '%s\n' "${CHANGED_ZIPS[@]}"
-              exit 1
-            else
-              ZIP_FILE="DAMAVAND-2.1.zip"
+              if [ "${#CHANGED_ZIPS[@]}" -eq 1 ]; then
+                ZIP_FILE="${CHANGED_ZIPS[0]}"
+              elif [ "${#CHANGED_ZIPS[@]}" -gt 1 ]; then
+                echo "::error::More than one root ZIP was added or changed in this commit. Run manually and enter the exact filename."
+                printf '%s\n' "${CHANGED_ZIPS[@]}"
+                exit 1
+              fi
+            fi
+
+            # For manual runs with an empty input (or pushes with no ZIP change),
+            # choose the root ZIP most recently modified in Git history.
+            if [ -z "$ZIP_FILE" ]; then
+              newest_time=-1
+              while IFS= read -r -d '' candidate; do
+                candidate="${candidate#./}"
+                commit_time="$(git log -1 --format=%ct -- "$candidate")"
+                if [ -n "$commit_time" ] && [ "$commit_time" -gt "$newest_time" ]; then
+                  newest_time="$commit_time"
+                  ZIP_FILE="$candidate"
+                fi
+              done < <(find . -maxdepth 1 -type f -name '*.zip' -print0)
             fi
           fi
 
+          if [ -z "$ZIP_FILE" ]; then
+            echo "::error::No ZIP file found in the repository root."
+            exit 1
+          fi
+
           if [[ "$ZIP_FILE" == */* || "$ZIP_FILE" != *.zip ]]; then
-            echo "::error::Enter a ZIP filename in the repository root, including .zip"
+            echo "::error::The selected value must be a ZIP filename in the repository root."
             exit 1
           fi
 
@@ -70,7 +94,7 @@ jobs:
             exit 1
           fi
 
-          echo "Selected ZIP: $ZIP_FILE"
+          echo "Selected ZIP automatically/by input: $ZIP_FILE"
 
           rm -rf extracted
           mkdir -p extracted
@@ -105,7 +129,7 @@ jobs:
             PROJECT_DIR="$(dirname "${SETTINGS_FILES[0]}")"
           fi
 
-          if [ ! -f "$PROJECT_DIR/settings.gradle" ] &&
+          if [ ! -f "$PROJECT_DIR/settings.gradle" ] && \
              [ ! -f "$PROJECT_DIR/settings.gradle.kts" ]; then
             echo "::error::Gradle settings file is missing."
             exit 1
@@ -216,4 +240,3 @@ jobs:
           path: ${{ steps.extract.outputs.project_dir }}/**/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
-          
