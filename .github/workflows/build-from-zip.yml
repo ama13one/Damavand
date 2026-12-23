@@ -47,8 +47,10 @@ jobs:
           else
             # For an upload/push, prefer the ZIP file changed in that commit.
             if [ "$EVENT_NAME" = "push" ]; then
+              # --diff-filter=d skips deleted paths: removing old ZIPs must not
+              # be mistaken for "several ZIPs changed at once".
               mapfile -t CHANGED_ZIPS < <(
-                git diff-tree --no-commit-id --name-only -r \
+                git diff-tree --no-commit-id --name-only -r --diff-filter=d \
                   "$GITHUB_SHA" -- '*.zip' |
                   grep -E '^[^/]+\.zip$' || true
               )
