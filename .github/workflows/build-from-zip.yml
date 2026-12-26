@@ -30,17 +30,13 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      # --------------------------------------------------
       # 1. Checkout
-      # --------------------------------------------------
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      # --------------------------------------------------
-      # 2. Select ZIP and validate archive
-      # --------------------------------------------------
+      # 2. Select and validate ZIP
       - name: Select and validate project ZIP
         id: extract
         shell: bash
@@ -54,6 +50,7 @@ jobs:
 
           if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "${INPUT_ZIP:-}" ]]; then
             ZIP_FILE="$INPUT_ZIP"
+
           elif [[ "$EVENT_NAME" == "push" ]]; then
             mapfile -t CHANGED_ZIPS < <(
               git diff-tree --no-commit-id --name-only -r \
@@ -64,7 +61,7 @@ jobs:
             if [[ "${#CHANGED_ZIPS[@]}" -eq 1 ]]; then
               ZIP_FILE="${CHANGED_ZIPS[0]}"
             elif [[ "${#CHANGED_ZIPS[@]}" -gt 1 ]]; then
-              echo "::error::Multiple ZIP files changed. Run manually and select one."
+              echo "::error::Multiple ZIP files changed."
               printf '%s\n' "${CHANGED_ZIPS[@]}"
               exit 1
             fi
@@ -96,38 +93,30 @@ jobs:
 
           if [[ ! -f "$ZIP_FILE" ]]; then
             echo "::error::Selected ZIP does not exist: $ZIP_FILE"
-            find . -maxdepth 1 -type f -name '*.zip' -printf '%f\n'
             exit 1
           fi
 
           echo "Selected ZIP: $ZIP_FILE"
 
-          # Verify the archive before extraction.
-          if ! unzip -tq "$ZIP_FILE"; then
-            echo "::error::ZIP archive is damaged or incomplete."
-            exit 1
-          fi
+          unzip -tq "$ZIP_FILE"
 
-          # Reject unsafe archive paths.
           python3 - "$ZIP_FILE" <<'PY'
           import sys
           import zipfile
           from pathlib import PurePosixPath
 
-          archive = sys.argv[1]
-
-          with zipfile.ZipFile(archive) as z:
-              for item in z.infolist():
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              for item in archive.infolist():
                   name = item.filename
                   path = PurePosixPath(name)
 
                   if path.is_absolute() or ".." in path.parts:
                       raise SystemExit(f"Unsafe ZIP path: {name}")
 
-                  if name.startswith("/") or "\\" in name:
+                  if "\\" in name:
                       raise SystemExit(f"Invalid ZIP path: {name}")
 
-          print("Archive path validation passed.")
+          print("ZIP validation passed.")
           PY
 
           rm -rf extracted
@@ -136,9 +125,7 @@ jobs:
 
           echo "zip_file=$ZIP_FILE" >> "$GITHUB_OUTPUT"
 
-      # --------------------------------------------------
       # 3. Detect Android project
-      # --------------------------------------------------
       - name: Detect Gradle project
         id: project
         shell: bash
@@ -179,28 +166,34 @@ jobs:
             echo "wrapper=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # --------------------------------------------------
-      # 4. Java
-      # --------------------------------------------------
+      # 4. Prepare diagnostics
+      - name: Prepare diagnostics
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/build-diagnostics"
+
+      # 5. Java
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-          cache: gradle
 
-      # --------------------------------------------------
-      # 5. Android SDK
-      # --------------------------------------------------
+      # 6. Android SDK
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+          packages: ''
 
+      # 7. Install required SDK packages
       - name: Install Android SDK packages
         shell: bash
         run: |
           set -euo pipefail
 
-          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --version
 
           sdkmanager --install \
             "platform-tools" \
@@ -211,18 +204,14 @@ jobs:
             "build-tools;35.0.0" \
             "build-tools;36.0.0"
 
-      # --------------------------------------------------
-      # 6. Gradle setup
-      # --------------------------------------------------
+      # 8. Gradle setup when wrapper is missing
       - name: Set up Gradle
         if: steps.project.outputs.wrapper == 'false'
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.7"
 
-      # --------------------------------------------------
-      # 7. Known dependency correction
-      # --------------------------------------------------
+      # 9. Correct known Compose dependency typo
       - name: Check Compose dependency
         working-directory: ${{ steps.project.outputs.project_dir }}
         shell: bash
@@ -235,7 +224,7 @@ jobs:
                 's/androidx\.compose\.ui\.graphics:graphics/androidx.compose.ui:ui-graphics/g' \
                 "$FILE"
 
-              echo "Corrected Compose graphics dependency: $FILE"
+              echo "Corrected dependency in: $FILE"
             fi
           done < <(
             find . -type f \
@@ -254,9 +243,7 @@ jobs:
             exit 1
           fi
 
-      # --------------------------------------------------
-      # 8. Build APK
-      # --------------------------------------------------
+      # 10. Build APK
       - name: Build debug APK
         id: build
         working-directory: ${{ steps.project.outputs.project_dir }}
@@ -264,17 +251,25 @@ jobs:
         run: |
           set -euo pipefail
 
-          mkdir -p "$GITHUB_WORKSPACE/build-diagnostics"
+          LOG="$GITHUB_WORKSPACE/build-diagnostics/gradle-build.log"
 
           if [[ -f gradlew ]]; then
             chmod +x gradlew
             ./gradlew --version
-            ./gradlew --no-daemon --stacktrace clean assembleDebug \
-              2>&1 | tee "$GITHUB_WORKSPACE/build-diagnostics/gradle-build.log"
+
+            ./gradlew \
+              --no-daemon \
+              --stacktrace \
+              clean assembleDebug \
+              2>&1 | tee "$LOG"
           else
             gradle --version
-            gradle --no-daemon --stacktrace clean assembleDebug \
-              2>&1 | tee "$GITHUB_WORKSPACE/build-diagnostics/gradle-build.log"
+
+            gradle \
+              --no-daemon \
+              --stacktrace \
+              clean assembleDebug \
+              2>&1 | tee "$LOG"
           fi
 
           mapfile -t APKS < <(
@@ -291,9 +286,7 @@ jobs:
           echo "APK files produced:"
           printf '%s\n' "${APKS[@]}"
 
-      # --------------------------------------------------
-      # 9. Save APK
-      # --------------------------------------------------
+      # 11. Upload APK
       - name: Upload APK artifact
         if: success()
         uses: actions/upload-artifact@v4
@@ -303,9 +296,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # --------------------------------------------------
-      # 10. Save diagnostics even on failure
-      # --------------------------------------------------
+      # 12. Upload diagnostics
       - name: Upload build diagnostics
         if: always()
         uses: actions/upload-artifact@v4
