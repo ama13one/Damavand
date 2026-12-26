@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       zip_file:
-        description: "Optional: exact ZIP filename in repository root (leave empty for automatic selection)"
+        description: "Optional: exact ZIP filename in repository root"
         required: false
         default: ""
         type: string
@@ -19,18 +19,29 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: damavand-android-build
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build Android APK
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
+      # --------------------------------------------------
+      # 1. Checkout
+      # --------------------------------------------------
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Select and extract project ZIP
+      # --------------------------------------------------
+      # 2. Select ZIP and validate archive
+      # --------------------------------------------------
+      - name: Select and validate project ZIP
         id: extract
         shell: bash
         env:
@@ -41,113 +52,179 @@ jobs:
 
           ZIP_FILE=""
 
-          # A manually supplied filename always takes priority.
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "${INPUT_ZIP:-}" ]; then
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "${INPUT_ZIP:-}" ]]; then
             ZIP_FILE="$INPUT_ZIP"
-          else
-            # For an upload/push, prefer the ZIP file changed in that commit.
-            if [ "$EVENT_NAME" = "push" ]; then
-              # --diff-filter=d skips deleted paths: removing old ZIPs must not
-              # be mistaken for "several ZIPs changed at once".
-              mapfile -t CHANGED_ZIPS < <(
-                git diff-tree --no-commit-id --name-only -r --diff-filter=d \
-                  "$GITHUB_SHA" -- '*.zip' |
-                  grep -E '^[^/]+\.zip$' || true
-              )
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            mapfile -t CHANGED_ZIPS < <(
+              git diff-tree --no-commit-id --name-only -r \
+                --diff-filter=ACMRT "$GITHUB_SHA" -- '*.zip' |
+                grep -E '^[^/]+\.zip$' || true
+            )
 
-              if [ "${#CHANGED_ZIPS[@]}" -eq 1 ]; then
-                ZIP_FILE="${CHANGED_ZIPS[0]}"
-              elif [ "${#CHANGED_ZIPS[@]}" -gt 1 ]; then
-                echo "::error::More than one root ZIP was added or changed in this commit. Run manually and enter the exact filename."
-                printf '%s\n' "${CHANGED_ZIPS[@]}"
-                exit 1
-              fi
-            fi
-
-            # For manual runs with an empty input (or pushes with no ZIP change),
-            # choose the root ZIP most recently modified in Git history.
-            if [ -z "$ZIP_FILE" ]; then
-              newest_time=-1
-              while IFS= read -r -d '' candidate; do
-                candidate="${candidate#./}"
-                commit_time="$(git log -1 --format=%ct -- "$candidate")"
-                if [ -n "$commit_time" ] && [ "$commit_time" -gt "$newest_time" ]; then
-                  newest_time="$commit_time"
-                  ZIP_FILE="$candidate"
-                fi
-              done < <(find . -maxdepth 1 -type f -name '*.zip' -print0)
+            if [[ "${#CHANGED_ZIPS[@]}" -eq 1 ]]; then
+              ZIP_FILE="${CHANGED_ZIPS[0]}"
+            elif [[ "${#CHANGED_ZIPS[@]}" -gt 1 ]]; then
+              echo "::error::Multiple ZIP files changed. Run manually and select one."
+              printf '%s\n' "${CHANGED_ZIPS[@]}"
+              exit 1
             fi
           fi
 
-          if [ -z "$ZIP_FILE" ]; then
-            echo "::error::No ZIP file found in the repository root."
+          if [[ -z "$ZIP_FILE" ]]; then
+            newest_time=-1
+
+            while IFS= read -r -d '' candidate; do
+              candidate="${candidate#./}"
+              commit_time="$(git log -1 --format=%ct -- "$candidate")"
+
+              if [[ -n "$commit_time" && "$commit_time" -gt "$newest_time" ]]; then
+                newest_time="$commit_time"
+                ZIP_FILE="$candidate"
+              fi
+            done < <(find . -maxdepth 1 -type f -name '*.zip' -print0)
+          fi
+
+          if [[ -z "$ZIP_FILE" ]]; then
+            echo "::error::No project ZIP found."
             exit 1
           fi
 
           if [[ "$ZIP_FILE" == */* || "$ZIP_FILE" != *.zip ]]; then
-            echo "::error::The selected value must be a ZIP filename in the repository root."
+            echo "::error::Only a ZIP filename in repository root is allowed."
             exit 1
           fi
 
-          if [ ! -f "$ZIP_FILE" ]; then
-            echo "::error::ZIP not found: $ZIP_FILE"
-            echo "ZIP files in repository root:"
+          if [[ ! -f "$ZIP_FILE" ]]; then
+            echo "::error::Selected ZIP does not exist: $ZIP_FILE"
             find . -maxdepth 1 -type f -name '*.zip' -printf '%f\n'
             exit 1
           fi
 
-          echo "Selected ZIP automatically/by input: $ZIP_FILE"
+          echo "Selected ZIP: $ZIP_FILE"
+
+          # Verify the archive before extraction.
+          if ! unzip -tq "$ZIP_FILE"; then
+            echo "::error::ZIP archive is damaged or incomplete."
+            exit 1
+          fi
+
+          # Reject unsafe archive paths.
+          python3 - "$ZIP_FILE" <<'PY'
+          import sys
+          import zipfile
+          from pathlib import PurePosixPath
+
+          archive = sys.argv[1]
+
+          with zipfile.ZipFile(archive) as z:
+              for item in z.infolist():
+                  name = item.filename
+                  path = PurePosixPath(name)
+
+                  if path.is_absolute() or ".." in path.parts:
+                      raise SystemExit(f"Unsafe ZIP path: {name}")
+
+                  if name.startswith("/") or "\\" in name:
+                      raise SystemExit(f"Invalid ZIP path: {name}")
+
+          print("Archive path validation passed.")
+          PY
 
           rm -rf extracted
           mkdir -p extracted
           unzip -oq "$ZIP_FILE" -d extracted
 
-          mapfile -t WRAPPERS < <(
-            find extracted -type f -name gradlew \
+          echo "zip_file=$ZIP_FILE" >> "$GITHUB_OUTPUT"
+
+      # --------------------------------------------------
+      # 3. Detect Android project
+      # --------------------------------------------------
+      - name: Detect Gradle project
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mapfile -t SETTINGS < <(
+            find extracted -type f \
+              \( -name settings.gradle -o -name settings.gradle.kts \) \
               -not -path '*/.git/*' -print
           )
 
-          if [ "${#WRAPPERS[@]}" -gt 1 ]; then
-            echo "::error::Multiple Gradle wrappers found. ZIP must contain one Android project."
-            printf '%s\n' "${WRAPPERS[@]}"
+          if [[ "${#SETTINGS[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one Gradle project."
+            printf '%s\n' "${SETTINGS[@]:-No settings files found}"
             exit 1
           fi
 
-          if [ "${#WRAPPERS[@]}" -eq 1 ]; then
-            PROJECT_DIR="$(dirname "${WRAPPERS[0]}")"
-          else
-            mapfile -t SETTINGS_FILES < <(
-              find extracted -type f \
-                \( -name settings.gradle -o -name settings.gradle.kts \) \
-                -not -path '*/.git/*' -print
-            )
+          PROJECT_DIR="$(dirname "${SETTINGS[0]}")"
 
-            if [ "${#SETTINGS_FILES[@]}" -ne 1 ]; then
-              echo "::error::Could not identify exactly one Gradle project."
-              printf '%s\n' "${SETTINGS_FILES[@]:-No settings files found}"
-              exit 1
-            fi
-
-            PROJECT_DIR="$(dirname "${SETTINGS_FILES[0]}")"
-          fi
-
-          if [ ! -f "$PROJECT_DIR/settings.gradle" ] && \
-             [ ! -f "$PROJECT_DIR/settings.gradle.kts" ]; then
-            echo "::error::Gradle settings file is missing."
+          if [[ ! -d "$PROJECT_DIR/app" ]]; then
+            echo "::error::Android app directory not found."
             exit 1
           fi
 
-          if [ ! -d "$PROJECT_DIR/app" ]; then
-            echo "::error::No app directory found in the selected project."
+          if [[ ! -f "$PROJECT_DIR/app/build.gradle" && \
+                ! -f "$PROJECT_DIR/app/build.gradle.kts" ]]; then
+            echo "::error::App Gradle build file not found."
             exit 1
           fi
 
           echo "Project directory: $PROJECT_DIR"
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "zip_file=$ZIP_FILE" >> "$GITHUB_OUTPUT"
 
-      - name: Check and fix known Compose dependency typo
-        working-directory: ${{ steps.extract.outputs.project_dir }}
+          if [[ -f "$PROJECT_DIR/gradlew" ]]; then
+            echo "wrapper=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "wrapper=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # --------------------------------------------------
+      # 4. Java
+      # --------------------------------------------------
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      # --------------------------------------------------
+      # 5. Android SDK
+      # --------------------------------------------------
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          yes | sdkmanager --licenses >/dev/null || true
+
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "platforms;android-35" \
+            "platforms;android-36" \
+            "build-tools;34.0.0" \
+            "build-tools;35.0.0" \
+            "build-tools;36.0.0"
+
+      # --------------------------------------------------
+      # 6. Gradle setup
+      # --------------------------------------------------
+      - name: Set up Gradle
+        if: steps.project.outputs.wrapper == 'false'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      # --------------------------------------------------
+      # 7. Known dependency correction
+      # --------------------------------------------------
+      - name: Check Compose dependency
+        working-directory: ${{ steps.project.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
@@ -157,7 +234,8 @@ jobs:
               sed -i \
                 's/androidx\.compose\.ui\.graphics:graphics/androidx.compose.ui:ui-graphics/g' \
                 "$FILE"
-              echo "Fixed known dependency typo in $FILE"
+
+              echo "Corrected Compose graphics dependency: $FILE"
             fi
           done < <(
             find . -type f \
@@ -172,73 +250,70 @@ jobs:
             --include='*.gradle.kts' \
             --include='*.toml' \
             'androidx.compose.ui.graphics:graphics' .; then
-            echo "::error::Incorrect Compose graphics dependency remains."
+            echo "::error::Invalid Compose dependency remains."
             exit 1
           fi
 
-      - name: Set up Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Set up Gradle
-        if: ${{ !hashFiles('extracted/**/gradlew') }}
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.7"
-
-      - name: Install Android SDK packages
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" \
-            -type f -name sdkmanager -print -quit)"
-
-          if [ -z "$SDKMANAGER" ]; then
-            echo "::error::Android SDK manager not found."
-            exit 1
-          fi
-
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-
-          "$SDKMANAGER" --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
-
+      # --------------------------------------------------
+      # 8. Build APK
+      # --------------------------------------------------
       - name: Build debug APK
         id: build
-        working-directory: ${{ steps.extract.outputs.project_dir }}
+        working-directory: ${{ steps.project.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
 
-          if [ -f gradlew ]; then
+          mkdir -p "$GITHUB_WORKSPACE/build-diagnostics"
+
+          if [[ -f gradlew ]]; then
             chmod +x gradlew
-            ./gradlew --no-daemon clean assembleDebug
+            ./gradlew --version
+            ./gradlew --no-daemon --stacktrace clean assembleDebug \
+              2>&1 | tee "$GITHUB_WORKSPACE/build-diagnostics/gradle-build.log"
           else
-            gradle --no-daemon clean assembleDebug
+            gradle --version
+            gradle --no-daemon --stacktrace clean assembleDebug \
+              2>&1 | tee "$GITHUB_WORKSPACE/build-diagnostics/gradle-build.log"
           fi
 
           mapfile -t APKS < <(
-            find . -type f -path '*/build/outputs/apk/debug/*.apk' \
+            find . -type f \
+              -path '*/build/outputs/apk/debug/*.apk' \
               -not -path '*/.gradle/*' -print
           )
 
-          if [ "${#APKS[@]}" -eq 0 ]; then
-            echo "::error::Build completed but no debug APK was found."
+          if [[ "${#APKS[@]}" -eq 0 ]]; then
+            echo "::error::Build finished without producing an APK."
             exit 1
           fi
 
           echo "APK files produced:"
           printf '%s\n' "${APKS[@]}"
 
+      # --------------------------------------------------
+      # 9. Save APK
+      # --------------------------------------------------
       - name: Upload APK artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: DAMAVAND-debug-APK
-          path: ${{ steps.extract.outputs.project_dir }}/**/build/outputs/apk/debug/*.apk
+          path: ${{ steps.project.outputs.project_dir }}/**/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+          retention-days: 14
+
+      # --------------------------------------------------
+      # 10. Save diagnostics even on failure
+      # --------------------------------------------------
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DAMAVAND-build-diagnostics
+          path: |
+            build-diagnostics/
+            extracted/**/build/reports/
+            extracted/**/build/outputs/logs/
+          if-no-files-found: ignore
           retention-days: 14
