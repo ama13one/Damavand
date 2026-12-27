@@ -14,6 +14,7 @@ on:
       - main
     paths:
       - "*.zip"
+      - "patches/**"
       - ".github/workflows/build-from-zip.yml"
 
 permissions:
@@ -30,13 +31,11 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      # 1. Checkout
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      # 2. Select and validate ZIP
       - name: Select and validate project ZIP
         id: extract
         shell: bash
@@ -86,18 +85,12 @@ jobs:
             exit 1
           fi
 
-          if [[ "$ZIP_FILE" == */* || "$ZIP_FILE" != *.zip ]]; then
-            echo "::error::Only a ZIP filename in repository root is allowed."
-            exit 1
-          fi
-
-          if [[ ! -f "$ZIP_FILE" ]]; then
-            echo "::error::Selected ZIP does not exist: $ZIP_FILE"
+          if [[ "$ZIP_FILE" == */* || "$ZIP_FILE" != *.zip || ! -f "$ZIP_FILE" ]]; then
+            echo "::error::Invalid or missing root ZIP: $ZIP_FILE"
             exit 1
           fi
 
           echo "Selected ZIP: $ZIP_FILE"
-
           unzip -tq "$ZIP_FILE"
 
           python3 - "$ZIP_FILE" <<'PY'
@@ -125,7 +118,6 @@ jobs:
 
           echo "zip_file=$ZIP_FILE" >> "$GITHUB_OUTPUT"
 
-      # 3. Detect Android project
       - name: Detect Gradle project
         id: project
         shell: bash
@@ -166,20 +158,63 @@ jobs:
             echo "wrapper=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # 4. Prepare diagnostics
+      # Apply repository patches AFTER ZIP extraction.
+      - name: Apply repository patches
+        id: patches
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+
+          PATCH_ROOT="$GITHUB_WORKSPACE/patches"
+
+          REQUIRED_PATCH="app/src/main/java/com/calitree/app/ui/VisualComponents.kt"
+
+          if [[ ! -f "$PATCH_ROOT/$REQUIRED_PATCH" ]]; then
+            echo "::error::Required patch is missing: patches/$REQUIRED_PATCH"
+            exit 1
+          fi
+
+          PATCH_COUNT=0
+
+          while IFS= read -r -d '' PATCH_FILE; do
+            RELATIVE_PATH="${PATCH_FILE#"$PATCH_ROOT"/}"
+            DESTINATION="$PROJECT_DIR/$RELATIVE_PATH"
+
+            mkdir -p "$(dirname "$DESTINATION")"
+            cp -f "$PATCH_FILE" "$DESTINATION"
+
+            echo "Applied patch: $RELATIVE_PATH"
+            PATCH_COUNT=$((PATCH_COUNT + 1))
+          done < <(find "$PATCH_ROOT" -type f -print0)
+
+          if [[ "$PATCH_COUNT" -eq 0 ]]; then
+            echo "::error::No patches were applied."
+            exit 1
+          fi
+
+          TARGET="$PROJECT_DIR/$REQUIRED_PATCH"
+
+          if grep -n 'quadraticTo' "$TARGET"; then
+            echo "::error::Old quadraticTo code is still present."
+            exit 1
+          fi
+
+          echo "Patch verification passed."
+          echo "Applied $PATCH_COUNT patch file(s)."
+
       - name: Prepare diagnostics
         shell: bash
         run: |
           mkdir -p "$GITHUB_WORKSPACE/build-diagnostics"
 
-      # 5. Java
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      # 6. Android SDK
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
@@ -187,7 +222,6 @@ jobs:
           log-accepted-android-sdk-licenses: false
           packages: ''
 
-      # 7. Install required SDK packages
       - name: Install Android SDK packages
         shell: bash
         run: |
@@ -204,14 +238,12 @@ jobs:
             "build-tools;35.0.0" \
             "build-tools;36.0.0"
 
-      # 8. Gradle setup when wrapper is missing
       - name: Set up Gradle
         if: steps.project.outputs.wrapper == 'false'
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.7"
 
-      # 9. Correct known Compose dependency typo
       - name: Check Compose dependency
         working-directory: ${{ steps.project.outputs.project_dir }}
         shell: bash
@@ -243,7 +275,6 @@ jobs:
             exit 1
           fi
 
-      # 10. Build APK
       - name: Build debug APK
         id: build
         working-directory: ${{ steps.project.outputs.project_dir }}
@@ -286,7 +317,6 @@ jobs:
           echo "APK files produced:"
           printf '%s\n' "${APKS[@]}"
 
-      # 11. Upload APK
       - name: Upload APK artifact
         if: success()
         uses: actions/upload-artifact@v4
@@ -296,7 +326,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # 12. Upload diagnostics
       - name: Upload build diagnostics
         if: always()
         uses: actions/upload-artifact@v4
